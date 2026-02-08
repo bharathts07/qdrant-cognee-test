@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Procurement AI Assistant</title>
+    <link rel="stylesheet" href="/static/chat.css">
+</head>
+<body>
+    <!-- Onboarding Tooltip -->
+    <div id="onboarding-tooltip" class="onboarding-tooltip hidden">
+        <div class="tooltip-content">
+            <button class="tooltip-close" onclick="closeOnboarding()">×</button>
+            <h3>🎉 Welcome to Procurement AI!</h3>
+            <p>Here are some quick tips to get started:</p>
+            <ul>
+                <li>💬 <strong>Ask questions</strong> in natural language</li>
+                <li>🕸️ Click <strong>"Graph"</strong> to visualize vendor-product relationships</li>
+                <li>🤖 Watch the <strong>routing indicator</strong> to see which backend is used</li>
+                <li>📊 Expand <strong>thinking blocks</strong> to see retrieval details</li>
+            </ul>
+            <button class="tooltip-btn" onclick="closeOnboarding()">Got it!</button>
+        </div>
+    </div>
+
+    <!-- Floating Action Button for Graph -->
+    <a href="/graph" class="fab" title="View Knowledge Graph Visualization">
+        <span class="fab-icon">🕸️</span>
+        <span class="fab-label">View Graph</span>
+    </a>
+
+    <div class="chat-container">
+        <!-- Header -->
+        <div class="chat-header">
+            <div class="header-content">
+                <h1>🛒 Procurement Assistant</h1>
+                <p class="header-subtitle">AI-powered procurement search with automatic backend routing</p>
+            </div>
+            <div class="header-status">
+                <button class="help-btn" onclick="showOnboarding()" title="Show help">
+                    <span>?</span>
+                </button>
+                <span id="routeIndicator" class="route-indicator"></span>
+            </div>
+        </div>
+        
+        <!-- Messages Area -->
+        <div id="messages" class="messages-area">
+            <!-- Welcome message -->
+            <div class="message assistant">
+                <div class="message-avatar">🤖</div>
+                <div class="message-bubble">
+                    <div class="message-content">
+                        <p>Hi! I'm your procurement assistant. I can help you search through invoices, vendors, products, and spending data.</p>
+                        <p><strong>Try asking (click to use):</strong></p>
+                        <div class="example-buttons">
+                            <button class="example-btn" onclick="setQuery('What products did we buy from TechSupply?')">What products did we buy from TechSupply?</button>
+                            <button class="example-btn" onclick="setQuery('Which vendors supply laptops?')">Which vendors supply laptops?</button>
+                            <button class="example-btn" onclick="setQuery('Find invoice INV-001')">Find invoice INV-001</button>
+                            <button class="example-btn" onclick="setQuery('Show spending trends by vendor')">Show spending trends by vendor</button>
+                        </div>
+                        <p class="hint">💡 I automatically choose between <span class="badge qdrant">Qdrant RAG</span> for factual lookups and <span class="badge cognee">cognee Graph</span> for relationship queries.</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Input Area -->
+        <div class="input-area">
+            <div class="input-wrapper">
+                <input 
+                    id="queryInput" 
+                    type="text" 
+                    placeholder="Ask about procurement data..."
+                    autofocus
+                    onkeypress="if(event.key === 'Enter') sendMessage()"
+                />
+                <button id="sendBtn" onclick="sendMessage()" title="Send message">
+                    <span id="sendIcon">→</span>
+                    <span id="loadingIcon" style="display:none">⏳</span>
+                </button>
+            </div>
+            <div class="input-hint">
+                Press <kbd>Enter</kbd> to send • Powered by Qdrant + cognee + Distil Labs
+            </div>
+        </div>
+    </div>
+    
+    <!-- Markdown parser -->
+    <script src="https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js"></script>
+    <script src="/static/chat.js"></script>
+</body>
+</html>

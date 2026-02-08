@@ -51,16 +51,16 @@ async def main():
     user_questions = [
         "Vendor 2 says they received a wrong payment, can you check whether all payments to Vendor 2 are correct?",
         "We ordered a new laptop from Vendor 3 but it was not delivered, can you check whether we ever paid for a laptop from Vendor 3?",
-        # "Vendor 4 complaints that we order always a few items from them. Do we always order low quantities from them?",
-        # "We are auditing our hardware budget. Have we paid for any storage devices or hard drives recently?",
-        # "Did we buy any 'UltraWide' monitors from Vendor 2, or were they standard screens?",
-        # "Can you confirm if the 'ASUS' equipment ordered last month has been fully paid for?",
-        # "We returned a defective item to Vendor 3 this month. Can you check if we received a refund or discount on that transaction?"
-        # "Which vendors consistently give us discounts on our orders?",
-        # "Do we usually wait until the due date to pay Vendor 15, or do we pay them early?",
-        # "Vendor 4 is asking for more business. Do we typically spend more with them or with Vendor 2?",
-        # "Is there any vendor where we constantly have payment discrepancies?",
-        # "Did we clear all our bills for the high-value equipment orders?"
+        "Vendor 4 complaints that we order always a few items from them. Do we always order low quantities from them?",
+        "We are auditing our hardware budget. Have we paid for any storage devices or hard drives recently?",
+        "Did we buy any 'UltraWide' monitors from Vendor 2, or were they standard screens?",
+        "Can you confirm if the 'ASUS' equipment ordered last month has been fully paid for?",
+        "We returned a defective item to Vendor 3 this month. Can you check if we received a refund or discount on that transaction?"
+        "Which vendors consistently give us discounts on our orders?",
+        "Do we usually wait until the due date to pay Vendor 15, or do we pay them early?",
+        "Vendor 4 is asking for more business. Do we typically spend more with them or with Vendor 2?",
+        "Is there any vendor where we constantly have payment discrepancies?",
+        "Did we clear all our bills for the high-value equipment orders?"
     ]
     system_prompt_path = pathlib.Path(
         os.path.join(pathlib.Path(__file__).parent, "prompts/system_prompt.txt")

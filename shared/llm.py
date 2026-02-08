@@ -128,3 +128,110 @@ def get_model_name() -> str:
     if _local_model is not None:
         return "distil-labs-local"
     return "none"
+
+
+def stream_llm_response(system_prompt: str, user_prompt: str, max_tokens: int = 512):
+    """
+    Stream LLM tokens as they're generated.
+    Yields individual tokens (str) for local mode or chunks for remote mode.
+    """
+    mode = _mode or _get_mode()
+
+    if mode == "remote":
+        yield from _remote_streaming(system_prompt, user_prompt, max_tokens)
+    else:
+        yield from _local_streaming(system_prompt, user_prompt, max_tokens)
+
+
+def _local_streaming(system_prompt: str, user_prompt: str, max_tokens: int):
+    """Stream tokens from local GGUF model."""
+    if _local_model is None:
+        yield "No local LLM loaded."
+        return
+
+    # Stop sequences to prevent instruction tags and repetition
+    stop_sequences = ["[/INST]", "</s>", "<|im_end|>", "\n\nQuestion:", "\n\nContext:"]
+
+    response_stream = _local_model.create_chat_completion(
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        max_tokens=max_tokens,
+        temperature=0.3,
+        stream=True,
+        stop=stop_sequences,
+    )
+
+    accumulated = ""
+    for chunk in response_stream:
+        if "choices" in chunk and len(chunk["choices"]) > 0:
+            delta = chunk["choices"][0].get("delta", {})
+            if "content" in delta:
+                content = delta["content"]
+                # Filter out instruction tokens
+                if "[/INST]" not in content and "</s>" not in content:
+                    accumulated += content
+                    # Check if we're hitting repetition (same text appears twice)
+                    if len(accumulated) > 100:
+                        half = len(accumulated) // 2
+                        first_half = accumulated[:half]
+                        second_half = accumulated[half:]
+                        # If second half starts with significant overlap from first half, stop
+                        if len(second_half) > 20 and first_half[-20:] in second_half[:40]:
+                            break
+                    yield content
+
+
+def _remote_streaming(system_prompt: str, user_prompt: str, max_tokens: int):
+    """Stream tokens from remote API."""
+    api_url = os.getenv("LLM_API_URL")
+    api_key = os.getenv("LLM_API_KEY", "")
+    model_name = os.getenv("LLM_MODEL_NAME", "distil-labs-slm")
+
+    if not api_url:
+        yield "LLM_API_URL not set."
+        return
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "max_tokens": max_tokens,
+        "temperature": 0.3,
+        "stream": True,
+    }
+
+    try:
+        r = requests.post(
+            f"{api_url.rstrip('/')}/chat/completions",
+            headers=headers,
+            json=payload,
+            stream=True,
+            timeout=60,
+        )
+        r.raise_for_status()
+
+        for line in r.iter_lines():
+            if line:
+                line = line.decode("utf-8")
+                if line.startswith("data: "):
+                    data_str = line[6:]
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        data = json.loads(data_str)
+                        if "choices" in data and len(data["choices"]) > 0:
+                            delta = data["choices"][0].get("delta", {})
+                            if "content" in delta:
+                                yield delta["content"]
+                    except json.JSONDecodeError:
+                        continue
+    except Exception as e:
+        yield f"Streaming error: {e}"

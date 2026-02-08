@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Knowledge Graph Visualization - Procurement Search</title>
+    <script src="https://d3js.org/d3.v7.min.js"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            background: linear-gradient(135deg, #faf8f3 0%, #f5f1e8 100%);\n            overflow: hidden;
+        }
+
+        #header {
+            background: linear-gradient(135deg, #8b7355 0%, #6b5b47 100%);\n            padding: 1rem 2rem;
+            box-shadow: 0 2px 10px rgba(139, 115, 85, 0.2);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        h1 {
+            font-size: 1.5rem;
+            color: #faf8f3;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .nav-links {
+            display: flex;
+            gap: 1rem;
+        }
+
+        .nav-link {
+            padding: 0.5rem 1rem;
+            background: #8b7355;
+            color: #faf8f3;
+            text-decoration: none;
+            border-radius: 6px;
+            transition: all 0.3s;
+            font-size: 0.9rem;
+        }
+
+        .nav-link:hover {
+            background: #6b5b47;
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(139, 115, 85, 0.4);
+        }
+
+        #controls {
+            background: #f5f1e8;
+            padding: 1rem 2rem;
+            display: flex;
+            gap: 2rem;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+
+        .control-group {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .control-group label {
+            font-size: 0.9rem;
+            color: #4a5568;
+            font-weight: 500;
+        }
+
+        .filter-btn {
+            padding: 0.4rem 1rem;
+            border: 2px solid #d4c9b8;
+            background: white;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: all 0.2s;
+            font-size: 0.85rem;
+            color: #2d2520;
+        }
+
+        .filter-btn.active {
+            background: #8b7355;
+            color: #faf8f3;
+            border-color: #8b7355;
+        }
+
+        .filter-btn:hover {
+            border-color: #8b7355;
+        }
+
+        #stats {
+            margin-left: auto;
+            font-size: 0.9rem;
+            color: #4a5568;
+            display: flex;
+            gap: 1.5rem;
+        }
+
+        .stat-item {
+            display: flex;
+            align-items: center;
+            gap: 0.3rem;
+        }
+
+        .stat-value {
+            font-weight: 600;
+            color: #2d3748;
+        }
+
+        #graph-container {
+            width: 100vw;
+            height: calc(100vh - 140px);
+            background: #ffffff;
+            position: relative;
+        }
+
+        svg {
+            width: 100%;
+            height: 100%;
+        }
+
+        .link {
+            stroke: #cbd5e0;
+            stroke-opacity: 0.6;
+        }
+
+        .link.highlighted {
+            stroke: #667eea;
+            stroke-width: 3px;
+            stroke-opacity: 1;
+        }
+
+        .node {
+            cursor: pointer;
+            transition: all 0.3s;
+        }
+
+        .node.vendor circle {
+            fill: #667eea;
+            stroke: #5568d3;
+            stroke-width: 2px;
+        }
+
+        .node.brand circle {
+            fill: #ed8936;
+            stroke: #dd6b20;
+            stroke-width: 2px;
+        }
+
+        .node.product circle {
+            fill: #48bb78;
+            stroke: #38a169;
+            stroke-width: 2px;
+        }
+
+        .node:hover circle {
+            stroke-width: 4px;
+            filter: brightness(1.1);
+        }
+
+        .node.dimmed circle {
+            opacity: 0.2;
+        }
+
+        .node.dimmed text {
+            opacity: 0.2;
+        }
+
+        .node text {
+            font-size: 11px;
+            fill: #2d3748;
+            pointer-events: none;
+            font-weight: 500;
+        }
+
+        .link.dimmed {
+            opacity: 0.1;
+        }
+
+        #tooltip {
+            position: absolute;
+            background: rgba(0, 0, 0, 0.9);
+            color: white;
+            padding: 0.75rem 1rem;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.2s;
+            max-width: 250px;
+            z-index: 1000;
+        }
+
+        #tooltip.visible {
+            opacity: 1;
+        }
+
+        .tooltip-title {
+            font-weight: 600;
+            margin-bottom: 0.5rem;
+            font-size: 1rem;
+        }
+
+        .tooltip-info {
+            display: flex;
+            flex-direction: column;
+            gap: 0.25rem;
+        }
+
+        .legend {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            background: rgba(255, 255, 255, 0.95);
+            padding: 1rem;
+            border-radius: 8px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+        }
+
+        .legend-title {
+            font-weight: 600;
+            margin-bottom: 0.5rem;
+            color: #2d3748;
+        }
+
+        .legend-item {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            margin-bottom: 0.3rem;
+            font-size: 0.85rem;
+        }
+
+        .legend-color {
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            border: 2px solid;
+        }
+
+        .legend-color.vendor {
+            background: #667eea;
+            border-color: #5568d3;
+        }
+
+        .legend-color.brand {
+            background: #ed8936;
+            border-color: #dd6b20;
+        }
+
+        .legend-color.product {
+            background: #48bb78;
+            border-color: #38a169;
+        }
+
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 1.2rem;
+            color: #4a5568;
+        }
+
+        .spinner {
+            display: inline-block;
+            width: 40px;
+            height: 40px;
+            border: 4px solid #e2e8f0;
+            border-top-color: #667eea;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        /* Floating Back Button */
+        .fab-back {
+            position: fixed;
+            bottom: 2rem;
+            left: 2rem;
+            background: linear-gradient(135deg, #8b7355 0%, #6b5b47 100%);\n            color: #faf8f3;
+            width: 60px;
+            height: 60px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            text-decoration: none;
+            box-shadow: 0 8px 24px rgba(139, 115, 85, 0.4);
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            z-index: 1000;
+            overflow: hidden;
+        }
+
+        .fab-back:hover {
+            width: 160px;
+            border-radius: 30px;
+            box-shadow: 0 12px 32px rgba(139, 115, 85, 0.6);
+            transform: translateY(-4px);
+        }
+
+        .fab-back-icon {
+            font-size: 1.5rem;
+            transition: all 0.3s;
+        }
+
+        .fab-back-label {
+            position: absolute;
+            left: 60px;
+            opacity: 0;
+            white-space: nowrap;
+            font-weight: 600;
+            font-size: 0.9rem;
+            transition: opacity 0.3s;
+        }
+
+        .fab-back:hover .fab-back-label {
+            opacity: 1;
+        }
+
+        .fab-back:hover .fab-back-icon {
+            margin-right: 50px;
+        }
+
+        /* Responsive Design */
+        @media (max-width: 768px) {
+            #header {
+                padding: 1rem;
+                flex-direction: column;
+                align-items: flex-start;
+                gap: 0.75rem;
+            }
+
+            h1 {
+                font-size: 1.25rem;
+            }
+
+            .nav-links {
+                width: 100%;
+                flex-wrap: wrap;
+            }
+
+            .nav-link {
+                font-size: 0.85rem;
+                padding: 0.4rem 0.8rem;
+            }
+
+            #controls {
+                padding: 0.75rem 1rem;
+                gap: 1rem;
+            }
+
+            .control-group label {
+                display: none;
+            }
+
+            .filter-btn {
+                font-size: 0.8rem;
+                padding: 0.35rem 0.75rem;
+            }
+
+            #stats {
+                width: 100%;
+                justify-content: space-around;
+                margin-left: 0;
+                font-size: 0.85rem;
+            }
+
+            #graph-container {
+                height: calc(100vh - 180px);
+            }
+
+            .legend {
+                bottom: 10px;
+                right: 10px;
+                padding: 0.75rem;
+                font-size: 0.8rem;
+            }
+
+            #side-panel {
+                width: 100%;
+                right: -100%;
+                top: 180px;
+                height: calc(100vh - 180px);
+            }
+
+            #side-panel.open {
+                right: 0;
+            }
+
+            .panel-header {
+                padding: 1rem;
+            }
+
+            .panel-title {
+                font-size: 1.1rem;
+            }
+
+            .panel-content {
+                padding: 1rem;
+            }
+
+            .fab-back {
+                bottom: 1rem;
+                left: 1rem;
+                width: 50px;
+                height: 50px;
+            }
+
+            .fab-back:hover {
+                width: 50px;
+                border-radius: 50%;
+            }
+
+            .fab-back-label {
+                display: none;
+            }
+        }
+
+        @media (max-width: 480px) {
+            h1 {
+                font-size: 1.1rem;
+            }
+
+            .nav-link {
+                font-size: 0.75rem;
+            }
+
+            #stats {
+                font-size: 0.75rem;
+            }
+
+            .filter-btn {
+                font-size: 0.75rem;
+                padding: 0.3rem 0.6rem;
+            }
+
+            .fab-back {
+                width: 44px;
+                height: 44px;
+            }
+
+            .fab-back-icon {
+                font-size: 1.2rem;
+            }
+        }
+
+        @media (min-width: 769px) and (max-width: 1024px) {
+            #side-panel {
+                width: 350px;
+            }
+        }
+
+        /* Side Panel */
+        #side-panel {
+            position: fixed;
+            right: -450px;
+            top: 140px;
+            width: 450px;
+            height: calc(100vh - 140px);
+            background: white;
+            box-shadow: -4px 0 20px rgba(0,0,0,0.15);
+            transition: right 0.3s ease;
+            overflow-y: auto;
+            z-index: 2000;
+        }
+
+        #side-panel.open {
+            right: 0;
+        }
+
+        .panel-header {
+            padding: 1.5rem;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            position: sticky;
+            top: 0;
+            z-index: 10;
+        }
+
+        .panel-title {
+            font-size: 1.3rem;
+            font-weight: 600;
+        }
+
+        .panel-close {
+            background: rgba(255,255,255,0.2);
+            border: none;
+            color: white;
+            width: 32px;
+            height: 32px;
+            border-radius: 50%;
+            cursor: pointer;
+            font-size: 1.2rem;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.2s;
+        }
+
+        .panel-close:hover {
+            background: rgba(255,255,255,0.3);
+            transform: scale(1.1);
+        }
+
+        .panel-content {
+            padding: 1.5rem;
+        }
+
+        .panel-section {
+            margin-bottom: 1.5rem;
+        }
+
+        .panel-section-title {
+            font-size: 1rem;
+            font-weight: 600;
+            color: #2d3748;
+            margin-bottom: 0.75rem;
+            padding-bottom: 0.5rem;
+            border-bottom: 2px solid #e2e8f0;
+        }
+
+        .info-grid {
+            display: grid;
+            grid-template-columns: 120px 1fr;
+            gap: 0.5rem;
+            margin-bottom: 1rem;
+        }
+
+        .info-label {
+            font-weight: 500;
+            color: #4a5568;
+        }
+
+        .info-value {
+            color: #2d3748;
+        }
+
+        .connection-list {
+            list-style: none;
+            padding: 0;
+            margin: 0;
+        }
+
+        .connection-item {
+            padding: 0.75rem;
+            background: #f7fafc;
+            border-left: 3px solid #667eea;
+            margin-bottom: 0.5rem;
+            border-radius: 4px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            transition: all 0.2s;
+        }
+
+        .connection-item:hover {
+            background: #edf2f7;
+            transform: translateX(4px);
+        }
+
+        .connection-item.product {
+            border-left-color: #48bb78;
+        }
+
+        .connection-item.vendor {
+            border-left-color: #667eea;
+        }
+
+        .connection-item.brand {
+            border-left-color: #ed8936;
+        }
+
+        .connection-name {
+            font-weight: 500;
+            color: #2d3748;
+        }
+
+        .connection-badge {
+            background: #667eea;
+            color: white;
+            padding: 0.25rem 0.5rem;
+            border-radius: 12px;
+            font-size: 0.75rem;
+            font-weight: 600;
+        }
+
+        .insight-box {
+            background: #f0f8ff;
+            border-left: 4px solid #4a90e2;
+            padding: 1rem;
+            border-radius: 4px;
+            margin-bottom: 1rem;
+        }
+
+        .insight-box strong {
+            color: #2d3748;
+        }
+
+        .empty-state {
+            text-align: center;
+            padding: 2rem;
+            color: #718096;
+        }
+
+        .action-button {
+            width: 100%;
+            padding: 0.75rem;
+            background: #667eea;
+            color: white;
+            border: none;
+            border-radius: 6px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+            margin-top: 0.5rem;
+        }
+
+        .action-button:hover {
+            background: #5568d3;
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.3);
+        }
+    </style>
+</head>
+<body>
+    <!-- Floating Back Button -->
+    <a href="/chat" class="fab-back" title="Back to Chat">
+        <span class="fab-back-icon">←</span>
+        <span class="fab-back-label">Back to Chat</span>
+    </a>
+
+    <div id="header">
+        <h1>
+            <span>🕸️</span>
+            Knowledge Graph Visualization
+        </h1>
+        <div class="nav-links">
+            <a href="/chat" class="nav-link">💬 Chat Interface</a>
+            <a href="/" class="nav-link">🏠 Home</a>
+        </div>
+    </div>
+
+    <div id="controls">
+        <div class="control-group">
+            <label>Filter:</label>
+            <button class="filter-btn active" data-filter="all">All</button>
+            <button class="filter-btn" data-filter="vendor">Vendors Only</button>
+            <button class="filter-btn" data-filter="product">Products Only</button>
+        </div>
+        
+        <div id="stats">
+            <div class="stat-item">
+                <span>Vendors:</span>
+                <span class="stat-value" id="vendor-count">-</span>
+            </div>
+            <div class="stat-item">
+                <span>Products:</span>
+                <span class="stat-value" id="product-count">-</span>
+            </div>
+            <div class="stat-item">
+                <span>Relationships:</span>
+                <span class="stat-value" id="relationship-count">-</span>
+            </div>
+        </div>
+    </div>
+
+    <div id="graph-container">
+        <div id="loading">
+            <div class="spinner"></div>
+            <div>Loading knowledge graph...</div>
+        </div>
+        <svg id="graph"></svg>
+        <div id="tooltip"></div>
+        
+        <!-- Side Panel for Detailed View -->
+        <div id="side-panel">
+            <div class="panel-header">
+                <div class="panel-title" id="panel-title">Details</div>
+                <button class="panel-close" onclick="closePanel()">×</button>
+            </div>
+            <div class="panel-content" id="panel-content">
+                <div class="empty-state">
+                    Click on any node to see detailed information
+                </div>
+            </div>
+        </div>
+        
+        <div class="legend">
+            <div class="legend-title">Node Types</div>
+            <div class="legend-item">
+                <div class="legend-color vendor"></div>
+                <span>Vendors (#1-20)</span>
+            </div>
+            <div class="legend-item">
+                <div class="legend-color brand"></div>
+                <span>Brands (manufacturers)</span>
+            </div>
+            <div class="legend-item">
+                <div class="legend-color product"></div>
+                <span>Products (categories)</span>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/graph.js"></script>
+</body>
+</html>

@@ -12,12 +12,38 @@ import os
 import sys
 import json
 import time
+from pathlib import Path
 from contextlib import asynccontextmanager
 
 import numpy as np
 from dotenv import load_dotenv
+
+# Load environment first
+load_dotenv()
+
+# Configure cognee to use local Ollama for BOTH embeddings and LLM BEFORE importing cognee
+os.environ["ENV"] = "dev"
+
+# Embedding settings for cognee (local Ollama) - REQUIRED
+os.environ["EMBEDDING_PROVIDER"] = "ollama"
+os.environ["EMBEDDING_MODEL"] = "nomic-embed-text:latest"
+os.environ["EMBEDDING_ENDPOINT"] = "http://localhost:11434/api/embed"
+os.environ["EMBEDDING_DIMENSIONS"] = "768"
+os.environ["HUGGINGFACE_TOKENIZER"] = "nomic-ai/nomic-embed-text-v1.5"
+os.environ["TRANSFORMERS_TRUST_REMOTE_CODE"] = "true"  # Auto-trust HuggingFace tokenizer code
+
+# LLM settings - Point OpenAI client to Ollama's OpenAI-compatible endpoint
+# This allows litellm to use Ollama as if it were OpenAI
+os.environ["OPENAI_API_KEY"] = "ollama"  # Ollama ignores this, but litellm requires it
+os.environ["OPENAI_API_BASE"] = "http://localhost:11434/v1"  # Ollama's OpenAI-compatible endpoint
+os.environ["OPENAI_BASE_URL"] = "http://localhost:11434/v1"  # Alternative env var name
+os.environ["LLM_PROVIDER"] = "openai"  # Tell cognee to use "openai" provider (but it goes to Ollama)
+os.environ["LLM_MODEL"] = "openai/cognee-distillabs-model-gguf-quantized"  # Prefix with openai/ for litellm
+os.environ["LLM_API_KEY"] = "ollama"
+
 from fastapi import FastAPI, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     FieldCondition,
@@ -35,11 +61,9 @@ from qdrant_client.models import (
     RecommendStrategy,
 )
 
-load_dotenv()
-
 # Add shared module to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from shared.llm import init_llm, get_llm_response, get_model_name, is_available as llm_available
+from shared.llm import init_llm, get_llm_response, get_model_name, is_available as llm_available, stream_llm_response
 from shared.embeddings import init_embeddings, get_embedding
 
 EMBED_MODEL_PATH = os.path.join(
@@ -117,9 +141,11 @@ async def lifespan(app: FastAPI):
     if cognee_available:
         try:
             from cognee_community_vector_adapter_qdrant import register
-            print("cognee initialized with Qdrant backend.")
+            # NOTE: Not calling register() - cognee uses its imported LanceDB data
+            # To use Qdrant instead, call register() but you'll need to re-run cognee.cognify()
+            print("✓ cognee available (using LanceDB backend with imported data)")
         except ImportError:
-            print("cognee available but Qdrant adapter not installed.")
+            print("✓ cognee available (using default LanceDB backend)")
     else:
         print("cognee not installed. /cognee-search and /add-knowledge endpoints disabled.")
 
@@ -130,590 +156,562 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Procurement Semantic Search", lifespan=lifespan)
 
 
-@app.get("/", response_class=HTMLResponse)
+@app.get("/")
 async def index():
-    return """
-    <!DOCTYPE html>
-    <html><head><title>Procurement Search</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: system-ui, sans-serif; background: #0a0a0a; color: #e0e0e0; padding: 2rem; max-width: 1200px; margin: 0 auto; }
-        h1 { color: #7c3aed; margin-bottom: 0.25rem; }
-        .subtitle { color: #666; margin-bottom: 1.5rem; font-size: 0.9rem; }
-        .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; margin-left: 0.5rem; }
-        .badge.local { background: #065f46; color: #6ee7b7; }
-        .badge.qdrant { background: #1e1b4b; color: #a5b4fc; }
-        .search-box { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
-        input { flex: 1; padding: 0.75rem; border-radius: 8px; border: 1px solid #333; background: #1a1a1a; color: #fff; font-size: 1rem; }
-        button { padding: 0.75rem 1.5rem; border-radius: 8px; border: none; background: #7c3aed; color: white; cursor: pointer; font-size: 1rem; }
-        button:hover { background: #6d28d9; }
-        select { padding: 0.75rem; border-radius: 8px; border: 1px solid #333; background: #1a1a1a; color: #fff; }
-        .controls { display: flex; gap: 0.5rem; margin-bottom: 1.5rem; flex-wrap: wrap; }
-        .controls label { color: #888; font-size: 0.85rem; display: flex; align-items: center; gap: 0.25rem; }
-        .controls input[type=checkbox] { accent-color: #7c3aed; }
-        .result { background: #1a1a1a; border: 1px solid #333; border-radius: 8px; padding: 1rem; margin-bottom: 0.75rem; transition: border-color 0.2s; }
-        .result:hover { border-color: #7c3aed; }
-        .result .meta { display: flex; gap: 1rem; margin-bottom: 0.5rem; }
-        .result .score { color: #7c3aed; font-weight: bold; }
-        .result .type { color: #22c55e; font-size: 0.85rem; }
-        .result .text { color: #ccc; font-size: 0.9rem; }
-        .result .actions { margin-top: 0.5rem; }
-        .result .actions button { padding: 0.25rem 0.75rem; font-size: 0.8rem; background: #333; }
-        .result .actions button:hover { background: #7c3aed; }
-        .stats { color: #888; margin-bottom: 1rem; font-size: 0.9rem; }
-        .group-header { color: #f59e0b; font-size: 1.1rem; margin: 1.5rem 0 0.5rem; border-bottom: 1px solid #333; padding-bottom: 0.25rem; }
-        .record-card { }
-        .record-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; }
-        .record-id { color: #a5b4fc; font-family: monospace; font-size: 0.9rem; }
-        .record-amount { color: #f59e0b; font-size: 1.2rem; font-weight: bold; }
-        .record-fields { display: flex; gap: 1rem; margin-bottom: 0.5rem; }
-        .field-val { color: #888; font-size: 0.85rem; }
-        .items { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.4rem; }
-        .item-chip { background: #262626; border: 1px solid #444; border-radius: 6px; padding: 0.2rem 0.6rem; font-size: 0.8rem; color: #ccc; }
-        .record-text { color: #ccc; font-size: 0.9rem; }
-    </style></head><body>
-    <h1>Procurement Search <span class="badge local">Local LLM</span> <span class="badge qdrant">Qdrant Cloud</span></h1>
-    <p class="subtitle">nomic-embed-text (local) + Qdrant Prefetch/RRF Fusion, Discovery API, Recommend API, Grouping</p>
-    <div class="search-box">
-        <input id="q" placeholder="Search invoices, products, vendors..." autofocus />
-        <select id="collection">
-            <option value="DocumentChunk_text">Invoices</option>
-            <option value="Entity_name">Entities</option>
-            <option value="TextSummary_text">Summaries</option>
-            <option value="TextDocument_name">Documents</option>
-        </select>
-        <button onclick="doSearch()">Search</button>
-        <button onclick="askQuestion()" style="background:#22c55e">Ask (RAG)</button>
-    </div>
-    <div class="controls">
-        <label><input type="checkbox" id="useFusion" checked /> Prefetch + RRF Fusion</label>
-        <label><input type="checkbox" id="groupByType" /> Group by type</label>
-        <label>Limit: <select id="limit"><option>10</option><option selected>20</option><option>50</option></select></label>
-    </div>
-    <div id="stats" class="stats"></div>
-    <div id="results"></div>
-    <script>
-    let lastResults = [];
+    """Redirect to chat interface."""
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(url="/chat")
 
-    async function doSearch() {
-        const q = document.getElementById('q').value;
-        if (!q) return;
-        const c = document.getElementById('collection').value;
-        const fusion = document.getElementById('useFusion').checked;
-        const group = document.getElementById('groupByType').checked;
-        const limit = document.getElementById('limit').value;
-        document.getElementById('results').innerHTML = '<p style="color:#888">Embedding query locally & searching Qdrant...</p>';
 
-        const url = group
-            ? `/search/grouped?q=${encodeURIComponent(q)}&collection=${c}&limit=${limit}`
-            : `/search?q=${encodeURIComponent(q)}&collection=${c}&limit=${limit}&use_fusion=${fusion}`;
-        const res = await fetch(url);
-        const data = await res.json();
+@app.get("/chat", response_class=HTMLResponse)
+async def chat_interface():
+    """Serve the modern chat interface."""
+    chat_path = Path(__file__).parent / "static" / "chat.html"
+    with open(chat_path, 'r') as f:
+        return f.read()
 
-        document.getElementById('stats').textContent =
-            `${data.total || data.results?.length || 0} results in ${data.time_ms}ms | Embed: ${data.embed_ms}ms | Search: ${data.search_ms}ms`;
 
-        if (group && data.groups) {
-            document.getElementById('results').innerHTML = Object.entries(data.groups).map(([type, items]) => `
-                <div class="group-header">${type} (${items.length})</div>
-                ${items.map(renderResult).join('')}
-            `).join('');
-        } else {
-            lastResults = data.results || [];
-            document.getElementById('results').innerHTML = lastResults.map(renderResult).join('');
+@app.get("/graph", response_class=HTMLResponse)
+async def graph_visualization():
+    """Serve the knowledge graph visualization interface."""
+    graph_path = Path(__file__).parent / "static" / "graph.html"
+    with open(graph_path, 'r') as f:
+        return f.read()
+
+
+@app.get("/api/graph-data")
+async def get_graph_data():
+    """
+    Build knowledge graph from procurement data.
+    Returns nodes (vendors + products) and edges (relationships).
+    """
+    import re
+    
+    # Fetch transaction summaries from Qdrant
+    summaries = qdrant.scroll(
+        collection_name="TextSummary_text",
+        limit=500,
+        with_payload=True
+    )
+    
+    # Extract entities using pattern matching
+    vendors = {}  # vendor_name -> count
+    products = {}  # product_name -> count
+    brands = {}  # brand_name -> count
+    relationships = {}  # (vendor, product) -> weight
+    brand_products = {}  # (brand, product) -> weight
+    
+    # Patterns based on actual data format
+    # Vendors are referenced as "Vendor 7", "vendor #15", "vendor 20", etc.
+    vendor_pattern = r'[Vv]endor\s*#?(\d+)'
+    # Product types
+    product_pattern = r'\b(monitor|laptop|SSD|RAM|keyboard|HDD|mouse|cable|switch|router|server|tablet|phone|printer|scanner|workstation|drive|adapter|NVMe)\b'
+    # Brand names found in the data
+    brand_pattern = r'\b(Team|AOC|WD Black|ViewSonic|Lenovo|Seagate|Toshiba|Ducky|Corsair|Samsung|Kingston|ASUS|Dell|HP|Logitech|Razer)\b'
+    
+    for point in summaries[0]:
+        text = point.payload.get('text', '')
+        
+        # Find vendor IDs
+        vendor_matches = re.findall(vendor_pattern, text)
+        vendor_ids = [f"Vendor {v}" for v in vendor_matches]
+        for v_id in vendor_ids:
+            vendors[v_id] = vendors.get(v_id, 0) + 1
+        
+        # Find products
+        product_matches = re.findall(product_pattern, text, re.IGNORECASE)
+        for p in product_matches:
+            product_name = p.upper() if p.upper() in ['SSD', 'HDD', 'RAM', 'NVME'] else p.title()
+            products[product_name] = products.get(product_name, 0) + 1
+        
+        # Find brands
+        brand_matches = re.findall(brand_pattern, text, re.IGNORECASE)
+        for b in brand_matches:
+            brand_name = b.title()
+            brands[brand_name] = brands.get(brand_name, 0) + 1
+        
+        # Create vendor -> product relationships
+        if vendor_ids and product_matches:
+            for v in vendor_ids:
+                for p in product_matches:
+                    product_name = p.upper() if p.upper() in ['SSD', 'HDD', 'RAM', 'NVME'] else p.title()
+                    key = (v, product_name)
+                    relationships[key] = relationships.get(key, 0) + 1
+        
+        # Create brand -> product relationships
+        if brand_matches and product_matches:
+            for b in brand_matches:
+                for p in product_matches:
+                    product_name = p.upper() if p.upper() in ['SSD', 'HDD', 'RAM', 'NVME'] else p.title()
+                    key = (b.title(), product_name)
+                    brand_products[key] = brand_products.get(key, 0) + 1
+    
+    # Build nodes - include vendors, brands, and products
+    nodes = []
+    
+    # Add vendor nodes
+    for vendor, count in vendors.items():
+        nodes.append({
+            'id': f'vendor_{vendor.lower().replace(" ", "_")}',
+            'label': vendor,
+            'type': 'vendor',
+            'group': 1,
+            'size': min(12 + count * 0.5, 35),  # Scale node size by frequency
+            'count': count
+        })
+    
+    # Add brand nodes (as a different type for distinction)
+    for brand, count in brands.items():
+        nodes.append({
+            'id': f'brand_{brand.lower().replace(" ", "_")}',
+            'label': brand,
+            'type': 'brand',
+            'group': 3,
+            'size': min(10 + count * 0.3, 25),
+            'count': count
+        })
+    
+    # Add product nodes
+    for product, count in products.items():
+        nodes.append({
+            'id': f'product_{product.lower().replace(" ", "_")}',
+            'label': product,
+            'type': 'product',
+            'group': 2,
+            'size': min(8 + count * 0.1, 30),
+            'count': count
+        })
+    
+    # Build edges - vendor->product and brand->product
+    edges = []
+    
+    # Vendor to product edges
+    for (vendor, product), weight in relationships.items():
+        edges.append({
+            'source': f'vendor_{vendor.lower().replace(" ", "_")}',
+            'target': f'product_{product.lower().replace(" ", "_")}',
+            'weight': weight,
+            'label': f'{weight} transaction{"s" if weight > 1 else ""}'
+        })
+    
+    # Brand to product edges
+    for (brand, product), weight in brand_products.items():
+        edges.append({
+            'source': f'brand_{brand.lower().replace(" ", "_")}',
+            'target': f'product_{product.lower().replace(" ", "_")}',
+            'weight': weight,
+            'label': f'{weight} item{"s" if weight > 1 else ""}'
+        })
+    
+    return {
+        'nodes': nodes,
+        'edges': edges,
+        'stats': {
+            'vendors': len(vendors),
+            'products': len(products),
+            'relationships': len(edges),
+            'total_transactions': len(summaries[0])
         }
     }
 
-    function parseText(raw) {
-        if (!raw) return null;
-        try { return JSON.parse(raw.replace(/'/g, '"')); } catch(e) {
-            try { return JSON.parse(raw); } catch(e2) { return null; }
-        }
-    }
 
-    function formatRecord(raw) {
-        const d = typeof raw === 'object' ? raw : parseText(raw);
-        if (!d) return `<div class="record-text">${String(raw).slice(0,300)}</div>`;
+# Mount static files directory (must be after route definitions to avoid conflicts)
+STATIC_DIR = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-        if (d.invoice_number || d.transaction_id) {
-            const id = d.invoice_number || d.transaction_id;
-            const amt = d.total || d.amount || 0;
-            const date = d.date || '';
-            const vendor = d.vendor_id ? `Vendor ${d.vendor_id}` : '';
-            const discount = d.discount ? `<span class="field-val" style="color:#22c55e">Discount: $${Number(d.discount).toLocaleString()}</span>` : '';
-            let itemsHtml = '';
-            if (d.items) {
-                let items = d.items;
-                if (typeof items === 'string') { try { items = JSON.parse(items.replace(/'/g, '"')); } catch(e) { items = []; } }
-                if (Array.isArray(items)) {
-                    itemsHtml = '<div class="items">' + items.map(i =>
-                        `<span class="item-chip">${i.product} x${i.qty} ($${Number(i.total).toLocaleString()})</span>`
-                    ).join('') + '</div>';
-                }
-            }
-            return `<div class="record-card">
-                <div class="record-header">
-                    <span class="record-id">${id}</span>
-                    <span class="record-amount">$${Number(amt).toLocaleString()}</span>
-                </div>
-                <div class="record-fields">
-                    <span class="field-val">${date}</span>
-                    <span class="field-val">${vendor}</span>
-                    ${discount}
-                </div>
-                ${itemsHtml}
-            </div>`;
-        }
-        // Entity or other
-        return `<div class="record-text">${String(d.text || d.name || JSON.stringify(d)).slice(0,200)}</div>`;
-    }
+# --- Chat & Graph Interface Endpoints ---
 
-    function renderResult(r) {
-        return `<div class="result">
-            <div class="meta">
-                <span class="score">${r.score.toFixed(4)}</span>
-                <span class="type">${r.type || ''}</span>
-            </div>
-            ${formatRecord(r.text)}
-            <div class="actions">
-                <button onclick="discover('${r.id}', true)">More like this</button>
-                <button onclick="discover('${r.id}', false)">Less like this</button>
-            </div>
-        </div>`;
-    }
 
-    let positiveCtx = null, negativeCtx = null;
-
-    async function discover(pointId, isPositive) {
-        if (isPositive) { positiveCtx = pointId; } else { negativeCtx = pointId; }
-        const q = document.getElementById('q').value || 'procurement';
-        const c = document.getElementById('collection').value;
-        let url = `/discover?q=${encodeURIComponent(q)}&collection=${c}`;
-        if (positiveCtx) url += `&positive_id=${positiveCtx}`;
-        if (negativeCtx) url += `&negative_id=${negativeCtx}`;
-        const res = await fetch(url);
-        const data = await res.json();
-        const method = data.method === 'discovery_api' ? 'Discovery API (target + context pairs)'
-            : data.method === 'recommend_api' ? 'Recommend API (positive/negative)'
-            : 'Vector search';
-        document.getElementById('stats').textContent = `${method}: ${data.results.length} results in ${data.time_ms}ms` +
-            (positiveCtx ? ` | +${positiveCtx.slice(0,8)}` : '') + (negativeCtx ? ` | -${negativeCtx.slice(0,8)}` : '');
-        document.getElementById('results').innerHTML = data.results.map(renderResult).join('');
-    }
-
-    async function askQuestion() {
-        const q = document.getElementById('q').value;
-        if (!q) return;
-        const c = document.getElementById('collection').value;
-        document.getElementById('results').innerHTML = '<p style="color:#888">Retrieving context via Qdrant Prefetch+Fusion, then asking LLM...</p>';
-        const res = await fetch(`/ask?q=${encodeURIComponent(q)}&collection=${c}`);
-        const data = await res.json();
-        document.getElementById('stats').textContent = `RAG: ${data.sources} sources | Retrieval: ${data.retrieval_ms}ms | LLM: ${data.llm_ms}ms | Model: ${data.model}`;
-        document.getElementById('results').innerHTML = `<div class="result" style="border-color:#22c55e"><div style="color:#22c55e;font-weight:bold;margin-bottom:0.5rem">Answer</div><div class="text" style="white-space:pre-wrap">${data.answer}</div></div>`;
-    }
-
-    document.getElementById('q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
-    </script></body></html>
+def classify_query(query: str) -> tuple[str, str, str]:
     """
+    Classify query to route to best backend.
+    Returns: (category, backend, reasoning)
+    """
+    prompt = f"""Classify this procurement query into ONE category:
+
+Query: "{query}"
+
+Categories:
+- factual_lookup: Looking up specific documents, invoices, transactions, or data points
+- relationship: Questions about connections between entities (vendors, products, categories)
+- trend: Pattern analysis over time, spending trends, seasonal patterns
+- aggregation: Calculations across multiple records (totals, averages, counts)
+
+Return ONLY the category name (one word, lowercase)."""
+
+    try:
+        response = get_llm_response("You are a query classifier. Return only the category name.", prompt, max_tokens=20)
+        category = response.strip().lower()
+        valid_categories = ["factual_lookup", "relationship", "trend", "aggregation"]
+        
+        for cat in valid_categories:
+            if cat in category:
+                category = cat
+                break
+        else:
+            category = "factual_lookup"
+        
+        # Determine backend and reasoning
+        if category in ["relationship", "trend", "aggregation"]:
+            backend = "cognee"
+            reasoning = f"{category.replace('_', ' ').title()} queries work best with knowledge graph relationships"
+        else:
+            backend = "qdrant"
+            reasoning = f"{category.replace('_', ' ').title()} queries work best with vector search and RAG"
+        
+        return category, backend, reasoning
+    except:
+        return "factual_lookup", "qdrant", "Fallback to vector search"
 
 
-@app.get("/search")
-async def search(
-    q: str = Query(...),
-    collection: str = Query("DocumentChunk_text"),
-    limit: int = Query(20, ge=1, le=100),
-    use_fusion: bool = Query(True),
-):
+async def qdrant_rag_stream(query: str):
     """
-    Qdrant Prefetch + RRF Fusion: fetch a broad candidate set, then fuse rankings.
-    Two prefetch branches with different limits create a multi-stage pipeline.
+    Stream Qdrant RAG pipeline with thinking blocks.
+    Yields SSE events: thinking, chunks, token, done
     """
+    import asyncio
+    
+    def sse_event(event_type: str, data: dict) -> str:
+        return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+    
+    # Step 1: Embedding
+    yield sse_event("thinking", {"step": "embedding", "status": "running", "message": "Embedding query..."})
     t0 = time.time()
-    query_vector = get_embedding(q)
+    await asyncio.sleep(0)  # Yield control
+    vector = get_embedding(query)
     embed_ms = round((time.time() - t0) * 1000, 1)
-
-    t1 = time.time()
-    if use_fusion:
-        # Multi-stage: two prefetches with different candidate pool sizes, fused with RRF
-        results = qdrant.query_points(
-            collection_name=collection,
-            prefetch=[
-                Prefetch(query=query_vector, using="text", limit=100),  # broad recall
-                Prefetch(query=query_vector, using="text", limit=50),   # tighter precision
-            ],
-            query=FusionQuery(fusion=Fusion.RRF),
-            limit=limit,
-            with_payload=True,
-        )
-    else:
-        results = qdrant.query_points(
-            collection_name=collection,
-            query=query_vector,
-            using="text",
-            limit=limit,
-            with_payload=True,
-        )
-    search_ms = round((time.time() - t1) * 1000, 1)
-
-    items = []
-    for point in results.points:
-        payload = point.payload or {}
-        items.append({
-            "id": str(point.id),
-            "score": point.score,
-            "text": payload.get("text", ""),
-            "type": payload.get("type", ""),
-            "payload": payload,
-        })
-
-    return {
-        "query": q,
-        "results": items,
-        "total": len(items),
-        "time_ms": round((time.time() - t0) * 1000, 1),
-        "embed_ms": embed_ms,
-        "search_ms": search_ms,
-        "method": "prefetch_rrf_fusion" if use_fusion else "basic_query",
-    }
-
-
-@app.get("/search/grouped")
-async def search_grouped(
-    q: str = Query(...),
-    collection: str = Query("DocumentChunk_text"),
-    limit: int = Query(20),
-):
-    """Search with results grouped by payload 'type' field using Qdrant's group API."""
+    
+    # Show vector preview for transparency
+    vector_preview = f"[{', '.join([f'{v:.4f}' for v in vector[:8]])}...] (768 dimensions)"
+    yield sse_event("thinking", {
+        "step": "embedding", 
+        "status": "complete", 
+        "time_ms": embed_ms,
+        "vector_preview": vector_preview,
+        "message": f"Query embedded: {vector_preview}"
+    })
+    
+    # Step 2: Retrieval with Prefetch + RRF
+    yield sse_event("thinking", {"step": "retrieval", "status": "running", "message": "Searching vector database..."})
     t0 = time.time()
-    query_vector = get_embedding(q)
-    embed_ms = round((time.time() - t0) * 1000, 1)
-
-    t1 = time.time()
-    groups = qdrant.query_points_groups(
-        collection_name=collection,
-        query=query_vector,
-        using="text",
-        group_by="type",
-        limit=limit,
-        group_size=5,
-        with_payload=True,
-    )
-    search_ms = round((time.time() - t1) * 1000, 1)
-
-    result_groups = {}
-    total = 0
-    for group in groups.groups:
-        key = str(group.id)
-        result_groups[key] = []
-        for hit in group.hits:
-            payload = hit.payload or {}
-            result_groups[key].append({
-                "id": str(hit.id),
-                "score": hit.score,
-                "text": payload.get("text", ""),
-                "type": payload.get("type", ""),
-                "payload": payload,
-            })
-            total += 1
-
-    return {
-        "query": q,
-        "groups": result_groups,
-        "total": total,
-        "time_ms": round((time.time() - t0) * 1000, 1),
-        "embed_ms": embed_ms,
-        "search_ms": search_ms,
-    }
-
-
-@app.get("/discover")
-async def discover(
-    q: str = Query(...),
-    collection: str = Query("DocumentChunk_text"),
-    positive_id: str = Query(None, description="Point ID to use as positive context"),
-    negative_id: str = Query(None, description="Point ID to use as negative context"),
-    limit: int = Query(20),
-):
-    """
-    Qdrant Discovery API: search with a target vector constrained by context pairs.
-    Uses DiscoverQuery with ContextPair(positive, negative) to steer results toward
-    the positive example and away from the negative example.
-    """
-    t0 = time.time()
-    query_vector = get_embedding(q)
-    embed_ms = round((time.time() - t0) * 1000, 1)
-
-    t1 = time.time()
-    if positive_id and negative_id:
-        # Full Discovery: target vector + context pair
-        results = qdrant.query_points(
-            collection_name=collection,
-            query=DiscoverQuery(
-                discover=DiscoverInput(
-                    target=query_vector,
-                    context=[ContextPair(positive=positive_id, negative=negative_id)],
-                )
-            ),
-            using="text",
-            limit=limit,
-            with_payload=True,
-        )
-    elif positive_id:
-        # Recommend with positive only
-        results = qdrant.query_points(
-            collection_name=collection,
-            query=RecommendQuery(
-                recommend=RecommendInput(
-                    positive=[positive_id],
-                    strategy=RecommendStrategy.AVERAGE_VECTOR,
-                )
-            ),
-            using="text",
-            limit=limit,
-            with_payload=True,
-        )
-    elif negative_id:
-        # Recommend with negative — find things unlike this point but matching query
-        results = qdrant.query_points(
-            collection_name=collection,
-            query=RecommendQuery(
-                recommend=RecommendInput(
-                    positive=[query_vector],
-                    negative=[negative_id],
-                    strategy=RecommendStrategy.BEST_SCORE,
-                )
-            ),
-            using="text",
-            limit=limit,
-            with_payload=True,
-        )
-    else:
-        results = qdrant.query_points(
-            collection_name=collection, query=query_vector, using="text", limit=limit, with_payload=True,
-        )
-    search_ms = round((time.time() - t1) * 1000, 1)
-
-    items = []
-    for point in results.points:
-        payload = point.payload or {}
-        items.append({
-            "id": str(point.id),
-            "score": point.score,
-            "text": payload.get("text", ""),
-            "type": payload.get("type", ""),
-            "payload": payload,
-        })
-
-    return {
-        "query": q,
-        "positive_id": positive_id,
-        "negative_id": negative_id,
-        "results": items,
-        "time_ms": round((time.time() - t0) * 1000, 1),
-        "embed_ms": embed_ms,
-        "search_ms": search_ms,
-        "method": "discovery_api" if (positive_id and negative_id) else "recommend_api" if (positive_id or negative_id) else "basic_query",
-    }
-
-
-@app.get("/recommend")
-async def recommend(
-    positive_ids: str = Query(..., description="Comma-separated positive point IDs"),
-    negative_ids: str = Query("", description="Comma-separated negative point IDs"),
-    collection: str = Query("DocumentChunk_text"),
-    strategy: str = Query("average_vector", description="average_vector or best_score"),
-    limit: int = Query(10),
-):
-    """
-    Qdrant Recommend API: find items similar to positive examples, dissimilar to negatives.
-    Supports AVERAGE_VECTOR (default) and BEST_SCORE strategies.
-    """
-    t0 = time.time()
-    pos = [pid.strip() for pid in positive_ids.split(",") if pid.strip()]
-    neg = [pid.strip() for pid in negative_ids.split(",") if pid.strip()]
-    strat = RecommendStrategy.BEST_SCORE if strategy == "best_score" else RecommendStrategy.AVERAGE_VECTOR
-
+    await asyncio.sleep(0)
+    
     results = qdrant.query_points(
-        collection_name=collection,
-        query=RecommendQuery(
-            recommend=RecommendInput(
-                positive=pos,
-                negative=neg if neg else None,
-                strategy=strat,
-            )
-        ),
-        using="text",
-        limit=limit,
-        with_payload=True,
-    )
-    items = []
-    for point in results.points:
-        payload = point.payload or {}
-        items.append({
-            "id": str(point.id),
-            "score": point.score,
-            "text": payload.get("text", ""),
-            "type": payload.get("type", ""),
-        })
-    return {
-        "results": items,
-        "time_ms": round((time.time() - t0) * 1000, 1),
-        "method": f"recommend_{strategy}",
-    }
-
-
-@app.get("/filter")
-async def filtered_search(
-    q: str = Query(...),
-    collection: str = Query("DocumentChunk_text"),
-    type_filter: str = Query(None, description="Filter by type field"),
-    limit: int = Query(20),
-):
-    """Semantic search with payload filter using indexed fields."""
-    t0 = time.time()
-    query_vector = get_embedding(q)
-
-    query_filter = None
-    if type_filter:
-        query_filter = Filter(
-            must=[FieldCondition(key="type", match=MatchValue(value=type_filter))]
-        )
-
-    results = qdrant.query_points(
-        collection_name=collection,
-        query=query_vector,
-        using="text",
-        query_filter=query_filter,
-        limit=limit,
-        with_payload=True,
-    )
-
-    items = []
-    for point in results.points:
-        payload = point.payload or {}
-        items.append({
-            "id": str(point.id),
-            "score": point.score,
-            "text": payload.get("text", ""),
-            "type": payload.get("type", ""),
-        })
-    return {"results": items, "time_ms": round((time.time() - t0) * 1000, 1)}
-
-
-@app.get("/ask")
-async def ask(q: str = Query(...), collection: str = Query("DocumentChunk_text"), limit: int = Query(5)):
-    """
-    RAG Q&A: retrieve relevant docs via Qdrant Prefetch+Fusion, then reason with LLM.
-    Uses OpenRouter (free Qwen3-4B), Groq, or any OpenAI-compatible endpoint.
-    """
-    t0 = time.time()
-    query_vector = get_embedding(q)
-
-    # Retrieve context via Prefetch + RRF Fusion
-    results = qdrant.query_points(
-        collection_name=collection,
+        collection_name="DocumentChunk_text",
         prefetch=[
-            Prefetch(query=query_vector, using="text", limit=50),
-            Prefetch(query=query_vector, using="text", limit=20),
+            Prefetch(query=vector, using="text", limit=50),
+            Prefetch(query=vector, using="text", limit=20),
         ],
         query=FusionQuery(fusion=Fusion.RRF),
-        limit=limit,
+        limit=5,
         with_payload=True,
+        with_vectors=True,  # Include vectors in response
     )
-
+    
+    chunks = []
     context_docs = []
     for p in results.points:
-        text = (p.payload or {}).get("text", "")
+        payload = p.payload or {}
+        text = payload.get("text", "")
         context_docs.append(text[:500])
-
-    context = "\n---\n".join(context_docs)
+        
+        # Get the vector from the point if available
+        chunk_vector = p.vector if hasattr(p, 'vector') and p.vector else None
+        vector_preview = None
+        if chunk_vector and isinstance(chunk_vector, (list, dict)):
+            # Handle both list and named vector formats
+            vec_data = chunk_vector.get('text', chunk_vector) if isinstance(chunk_vector, dict) else chunk_vector
+            if vec_data and len(vec_data) > 0:
+                vector_preview = f"[{', '.join([f'{v:.4f}' for v in vec_data[:8]])}...]"
+        
+        chunks.append({
+            "id": str(p.id),
+            "score": round(p.score, 3),
+            "text": text[:200] + "..." if len(text) > 200 else text,
+            "type": payload.get("type", "unknown"),
+            "vector_preview": vector_preview,
+        })
+    
     retrieval_ms = round((time.time() - t0) * 1000, 1)
-
-    # LLM reasoning via local Distil Labs model or cloud fallback
-    t1 = time.time()
-    try:
-        answer = get_llm_response(
-            "You are a procurement analyst. Answer questions using the provided context from invoices, transactions, and vendor data. Be specific with numbers and dates.",
-            f"Context:\n{context}\n\nQuestion: {q}",
-        )
-    except Exception as e:
-        answer = f"LLM error: {e}"
-    llm_ms = round((time.time() - t1) * 1000, 1)
-
-    model_name = get_model_name()
-    return {
-        "question": q,
-        "answer": answer,
-        "sources": len(context_docs),
-        "retrieval_ms": retrieval_ms,
-        "llm_ms": llm_ms,
-        "model": model_name,
-    }
-
-
-@app.get("/collections")
-async def list_collections():
-    result = {}
-    for c in COLLECTIONS:
-        info = qdrant.get_collection(c)
-        result[c] = {"points": info.points_count, "vectors_size": info.config.params.vectors.size}
-    return result
-
-
-# --- cognee integration: graph-aware search + knowledge ingestion ---
-
-
-@app.get("/cognee-search")
-async def cognee_search(q: str = Query(...), search_type: str = Query("INSIGHTS")):
-    """
-    cognee graph-aware search: queries the knowledge graph using vector similarity
-    combined with graph traversal for deeper, relationship-aware results.
-
-    Search types: CHUNKS, SUMMARIES, RAG_COMPLETION, GRAPH_COMPLETION, NATURAL_LANGUAGE
-    """
-    if not cognee_available:
-        return {"error": "cognee not installed. Run: uv add cognee cognee-community-vector-adapter-qdrant"}
-
+    yield sse_event("thinking", {
+        "step": "retrieval",
+        "status": "complete",
+        "time_ms": retrieval_ms,
+        "chunks_found": len(chunks)
+    })
+    yield sse_event("chunks", {"data": chunks})
+    
+    # Step 3: LLM Generation (streaming)
+    yield sse_event("thinking", {"step": "generation", "status": "running", "message": "Generating answer..."})
     t0 = time.time()
+    
+    context = "\n---\n".join(context_docs)
+    system_prompt = "You are a helpful procurement analyst. Answer questions concisely using the provided context."
+    user_prompt = f"Context:\n{context}\n\nQuestion: {query}\n\nProvide a brief, direct answer:"
+    
+    try:
+        for token in stream_llm_response(system_prompt, user_prompt, max_tokens=150):
+            yield sse_event("token", {"text": token})
+            await asyncio.sleep(0)
+    except Exception as e:
+        yield sse_event("token", {"text": f"[Error: {e}]"})
+    
+    llm_ms = round((time.time() - t0) * 1000, 1)
+    yield sse_event("thinking", {"step": "generation", "status": "complete", "time_ms": llm_ms})
+    yield sse_event("done", {"method": "qdrant_rag", "total_chunks": len(chunks)})
+
+
+async def cognee_stream(query: str, search_type: str = "CHUNKS"):
+    """
+    Stream cognee search results with thinking blocks (raw data).
+    """
+    import asyncio
+    
+    def sse_event(event_type: str, data: dict) -> str:
+        return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+    
+    if not cognee_available:
+        yield sse_event("error", {"message": "cognee not available"})
+        yield sse_event("done", {"method": "cognee_error"})
+        return
+    
+    # Step 1: Graph Search
+    yield sse_event("thinking", {"step": "graph_search", "status": "running", "message": "Searching knowledge graph..."})
+    t0 = time.time()
+    await asyncio.sleep(0)
+    
     try:
         st = getattr(SearchType, search_type.upper(), SearchType.CHUNKS)
-        results = await cognee.search(query_text=q, query_type=st)
-        items = [str(r) for r in results[:20]]
+        results = await cognee.search(query_text=query, query_type=st)
+        items = [str(r)[:300] for r in results[:10]]
     except Exception as e:
-        return {"error": f"cognee search failed: {e}", "time_ms": round((time.time() - t0) * 1000, 1)}
+        yield sse_event("error", {"message": f"cognee search failed: {e}"})
+        yield sse_event("done", {"method": "cognee_error"})
+        return
+    
+    search_ms = round((time.time() - t0) * 1000, 1)
+    yield sse_event("thinking", {"step": "graph_search", "status": "complete", "time_ms": search_ms, "results_found": len(items)})
+    
+    # Step 2: Stream results as tokens
+    yield sse_event("thinking", {"step": "formatting", "status": "running", "message": "Formatting results..."})
+    
+    formatted_response = f"Found {len(items)} results:\n\n"
+    for i, item in enumerate(items, 1):
+        formatted_response += f"{i}. {item}\n\n"
+    
+    # Stream the formatted response
+    for chunk in [formatted_response[i:i+50] for i in range(0, len(formatted_response), 50)]:
+        yield sse_event("token", {"text": chunk})
+        await asyncio.sleep(0.01)
+    
+    yield sse_event("thinking", {"step": "formatting", "status": "complete", "time_ms": 10})
+    yield sse_event("done", {"method": f"cognee_{search_type}", "total_results": len(items)})
 
-    return {
-        "query": q,
-        "search_type": search_type,
-        "results": items,
-        "total": len(items),
-        "time_ms": round((time.time() - t0) * 1000, 1),
-        "method": "cognee_graph_search",
-    }
 
-
-@app.post("/add-knowledge")
-async def add_knowledge(text: str = Query(..., description="Text to ingest into the knowledge graph")):
+async def cognee_stream_with_llm(query: str):
     """
-    Add new data to the cognee knowledge graph. Runs cognee.add() + cognee.cognify()
-    to extract entities, relationships, and summaries, then stores in Qdrant.
+    Stream cognee-style search using Qdrant collections populated by cognee export.
+    Searches both Entity and TextSummary collections for graph-aware results.
     """
-    if not cognee_available:
-        return {"error": "cognee not installed. Run: uv add cognee cognee-community-vector-adapter-qdrant"}
-
+    import asyncio
+    
+    def sse_event(event_type: str, data: dict) -> str:
+        return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+    
+    # Step 1: Search cognee's knowledge graph data in Qdrant
+    yield sse_event("thinking", {"step": "graph_search", "status": "running", "message": "Searching knowledge graph (entities + summaries)..."})
     t0 = time.time()
+    await asyncio.sleep(0)
+    
     try:
-        await cognee.add(text)
-        await cognee.cognify()
+        # Embed query using our working embedding model
+        query_vector = get_embedding(query)
+        
+        # For trend/aggregation queries, retrieve MORE data to enable proper analysis
+        # Search TextSummary collection (invoice/transaction summaries) - get 30 for trends
+        summary_results = qdrant.query_points(
+            collection_name="TextSummary_text",
+            query=query_vector,
+            using="text",
+            limit=30,  # More summaries for trend analysis
+            with_payload=True,
+            with_vectors=True,  # Include vectors for transparency
+        )
+        
+        # Search Entity collection (vendors, products, SKUs, etc.)
+        # Filter out IndexSchema metadata - we only want actual entities
+        entity_filter = Filter(
+            must_not=[
+                FieldCondition(key="type", match=MatchValue(value="IndexSchema"))
+            ]
+        )
+        
+        entity_results = qdrant.query_points(
+            collection_name="Entity_name",
+            query=query_vector,
+            using="text",
+            query_filter=entity_filter,
+            limit=20,  # Get more since we're filtering
+            with_payload=True,
+            with_vectors=True,  # Include vectors for transparency
+        )
+        
+        # Combine results - prioritize summaries for trend queries
+        context_items = []
+        
+        # Add top transaction/invoice summaries (for trend analysis)
+        for p in summary_results.points[:20]:  # Use top 20 summaries
+            text = p.payload.get("text", "")
+            if text and len(str(text)) > 10:
+                context_items.append(f"{str(text)[:400]}")
+        
+        # Add relevant entities (vendors, products)
+        for p in entity_results.points[:5]:  # Top 5 entities
+            text = p.payload.get("text", "")
+            name = p.payload.get("name", "")
+            if name and len(str(name)) > 2:
+                context_items.append(f"Entity: {name}")
+        
+        if not context_items:
+            raise ValueError("No results from knowledge graph search")
+            
     except Exception as e:
-        return {"error": f"cognee ingestion failed: {e}", "time_ms": round((time.time() - t0) * 1000, 1)}
+        # Fallback to Qdrant RAG on error
+        yield sse_event("thinking", {"step": "fallback", "status": "running", "message": f"Knowledge graph search error, using standard RAG..."})
+        async for event in qdrant_rag_stream(query):
+            yield event
+        return
+    
+    search_ms = round((time.time() - t0) * 1000, 1)
+    yield sse_event("thinking", {"step": "graph_search", "status": "complete", "time_ms": search_ms, "results_found": len(context_items)})
+    
+    # Show retrieved chunks for transparency - both summaries and entities
+    chunks_preview = []
+    
+    # Add summaries
+    for i, p in enumerate(summary_results.points[:8], 1):  # Top 8 summaries
+        payload = p.payload or {}
+        
+        # Extract vector preview
+        chunk_vector = p.vector if hasattr(p, 'vector') and p.vector else None
+        vector_preview = None
+        if chunk_vector and isinstance(chunk_vector, (list, dict)):
+            vec_data = chunk_vector.get('text', chunk_vector) if isinstance(chunk_vector, dict) else chunk_vector
+            if vec_data and len(vec_data) > 0:
+                vector_preview = f"[{', '.join([f'{v:.4f}' for v in vec_data[:8]])}...]"
+        
+        chunks_preview.append({
+            "id": str(p.id),
+            "score": round(p.score, 3),
+            "text": str(payload.get("text", ""))[:250],
+            "type": "📄 Transaction Summary",
+            "vector_preview": vector_preview,
+        })
+    
+    # Add entities
+    for i, p in enumerate(entity_results.points[:5], 1):  # Top 5 entities
+        payload = p.payload or {}
+        entity_name = payload.get("name", "")
+        entity_type = payload.get("type", "Entity")
+        text = payload.get("text", "")
+        
+        # Extract vector preview
+        chunk_vector = p.vector if hasattr(p, 'vector') and p.vector else None
+        vector_preview = None
+        if chunk_vector and isinstance(chunk_vector, (list, dict)):
+            vec_data = chunk_vector.get('text', chunk_vector) if isinstance(chunk_vector, dict) else chunk_vector
+            if vec_data and len(vec_data) > 0:
+                vector_preview = f"[{', '.join([f'{v:.4f}' for v in vec_data[:8]])}...]"
+        
+        if entity_name:
+            display_text = f"{entity_name} ({entity_type})"
+            if text:
+                display_text += f" - {str(text)[:150]}"
+            chunks_preview.append({
+                "id": str(p.id),
+                "score": round(p.score, 3),
+                "text": display_text,
+                "type": "🏢 Graph Entity",
+                "vector_preview": vector_preview,
+            })
+    
+    yield sse_event("chunks", {"data": chunks_preview})
+    
+    # Step 2: LLM Synthesis with explicit trend analysis instruction
+    yield sse_event("thinking", {"step": "generation", "status": "running", "message": "Analyzing trends and aggregating data..."})
+    t0 = time.time()
+    
+    context = "\n---\n".join(context_items)
+    system_prompt = """You are a procurement data analyst. When asked about trends or aggregations:
+1. AGGREGATE the data by vendor, product, or time period
+2. Calculate TOTALS and identify PATTERNS
+3. Present findings in a structured, comparative format
+4. Include specific numbers and time periods when available"""
+    
+    user_prompt = f"""Transaction and invoice data from knowledge graph:
 
-    return {
-        "status": "ok",
-        "message": "Knowledge ingested and graph updated.",
-        "time_ms": round((time.time() - t0) * 1000, 1),
-        "method": "cognee_ecl_pipeline",
-    }
+{context}
+
+Question: {query}
+
+Analyze the data above and provide:
+- Aggregated totals by vendor
+- Key trends or patterns
+- Comparative insights
+Be specific with numbers."""
+    
+    try:
+        for token in stream_llm_response(system_prompt, user_prompt, max_tokens=250):
+            yield sse_event("token", {"text": token})
+            await asyncio.sleep(0)
+    except Exception as e:
+        yield sse_event("token", {"text": f"[Error: {e}]"})
+    
+    llm_ms = round((time.time() - t0) * 1000, 1)
+    yield sse_event("thinking", {"step": "generation", "status": "complete", "time_ms": llm_ms})
+    yield sse_event("done", {"method": "cognee_graph_rag", "total_results": len(context_items)})
+
+
+@app.get("/chat-stream")
+async def chat_stream(q: str = Query(...)):
+    """
+    Main chat endpoint with automatic routing and SSE streaming.
+    Returns Server-Sent Events for real-time UI updates.
+    """
+    async def event_generator():
+        def sse_event(event_type: str, data: dict) -> str:
+            return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+        
+        # Step 0: Classify query and show routing decision
+        yield sse_event("thinking", {"step": "routing", "status": "running", "message": "Analyzing query type..."})
+        t0 = time.time()
+        category, backend, reasoning = classify_query(q)
+        routing_ms = round((time.time() - t0) * 1000, 1)
+        
+        yield sse_event("thinking", {
+            "step": "routing",
+            "status": "complete",
+            "time_ms": routing_ms,
+            "category": category,
+            "backend": backend,
+            "reasoning": reasoning,
+            "message": f"Routing to {backend.upper()}: {reasoning}"
+        })
+        
+        # Send route indicator for UI badge
+        yield sse_event("route", {"category": category, "backend": backend, "query": q})
+        
+        # Route to appropriate backend with fallback
+        if backend == "cognee" and cognee_available:
+            # Use cognee for graph-based queries (with automatic fallback)
+            async for event in cognee_stream_with_llm(q):
+                yield event
+        else:
+            # Use Qdrant RAG for factual lookups
+            async for event in qdrant_rag_stream(q):
+                yield event
+    
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 if __name__ == "__main__":
